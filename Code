@@ -1,0 +1,339 @@
+import matplotlib.pyplot as plt
+import numpy as np
+import xarray as xr
+import rioxarray
+import rasterio
+from rasterio.mask import mask as rio_mask
+import pandas as pd
+import os
+os.environ['USE_PYGEOS'] = '0'
+import geopandas as gpd
+import matplotlib.colors as mcolors
+from shapely.geometry import shape, box
+from pathlib import Path
+
+import pystac
+from pystac_client import Client
+import planetary_computer as pc
+import stackstac
+import dask.diagnostics
+
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import GroupShuffleSplit
+from sklearn.metrics import (
+    confusion_matrix, classification_report,
+    accuracy_score, cohen_kappa_score
+)
+
+import warnings
+warnings.filterwarnings('ignore')
+
+OUTPUT_DIR = "output/"
+Path(OUTPUT_DIR).mkdir(exist_ok=True)
+
+print("All imports successful.")
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+# Study area (French Alps subset)
+BBOX = [6.7, 45.75, 7.1, 46.0]
+
+AOI = {
+    "type": "Polygon",
+    "coordinates": [[
+        [BBOX[0], BBOX[1]],
+        [BBOX[2], BBOX[1]],
+        [BBOX[2], BBOX[3]],
+        [BBOX[0], BBOX[3]],
+        [BBOX[0], BBOX[1]]
+    ]]
+}
+
+# Output CRS (UTM zone 32N - covers the French Alps)
+EPSG = 32632
+
+# Landsat bands to load
+LANDSAT_ASSETS = ["blue", "green", "red", "nir08", "swir16", "swir22", "qa_pixel"]
+
+# Time periods with platform filters
+PERIODS = {
+    "early": {
+        "date_start": "2004-07-01T00:00:00Z",
+        "date_end":   "2006-08-31T23:59:59Z",
+        "platforms":  ["landsat-5"],
+        "label":      "2004-2006"
+    },
+    "mid": {
+        "date_start": "2013-07-01T00:00:00Z",
+        "date_end":   "2015-07-31T23:59:59Z",
+        "platforms":  ["landsat-8"],
+        "label":      "2013-2015"
+    },
+    "recent": {
+        "date_start": "2022-07-01T00:00:00Z",
+        "date_end":   "2024-08-31T23:59:59Z",
+        "platforms":  ["landsat-8", "landsat-9"],
+        "label":      "2022-2024"
+    }
+}
+
+print("Configuration set.")
+
+
+def search_landsat(aoi, date_start, date_end, platforms, max_cloud=50):
+    """
+    Fetches a large stack of data to ensure the median filter 
+    has enough valid pixels to reconstruct the terrain.
+    """
+    catalog = Client.open("https://planetarycomputer.microsoft.com/api/stac/v1")
+    daterange = {"interval": [date_start, date_end]}
+    
+    if len(platforms) == 1:
+        pf = {"op": "=", "args": [{"property": "platform"}, platforms[0]]}
+    else:
+        pf = {"op": "or", "args": [{"op": "=", "args": [{"property": "platform"}, p]} for p in platforms]}
+    
+    search = catalog.search(filter_lang="cql2-json", filter={
+        "op": "and",
+        "args": [
+            {"op": "s_intersects", "args": [{"property": "geometry"}, aoi]},
+            {"op": "anyinteracts", "args": [{"property": "datetime"}, daterange]},
+            {"op": "=", "args": [{"property": "collection"}, "landsat-c2-l2"]},
+            {"op": "<=", "args": [{"property": "eo:cloud_cover"}, max_cloud]},
+            pf
+        ]
+    })
+    
+    items = search.get_all_items()
+    print(f"  Total scenes found (<{max_cloud}% cloud): {len(items)}")
+    return items
+    
+    # --- THE FIX: SORT BY CLOUD COVER ---
+    # Sort the list of scenes from lowest cloud cover to highest
+    items_sorted = sorted(items, key=lambda x: x.properties.get("eo:cloud_cover", 100))
+    
+    # Keep only the absolute clearest scenes (e.g., the top 12)
+    # This prevents the median composite from being overwhelmed by persistent clouds
+    best_items = items_sorted[:12]
+    
+    print(f"  Total scenes found (<{max_cloud}% cloud): {len(items)}")
+    print(f"  Keeping the {len(best_items)} clearest scenes for compositing.")
+    
+    return pystac.ItemCollection(best_items)
+
+def filter_overlap(items, aoi, min_overlap=0.9):
+    """Keep scenes covering >90% of the AOI."""
+    aoi_geom = shape(aoi)
+    aoi_area = aoi_geom.area
+    
+    filtered = []
+    for item in items:
+        item_geom = shape(item.geometry)
+        overlap = item_geom.intersection(aoi_geom).area / aoi_area
+        if overlap > min_overlap:
+            filtered.append(item)
+    
+    print(f"  After overlap filter: {len(filtered)} scenes")
+    return pystac.ItemCollection(filtered)
+
+
+def filter_summer(items):
+    """
+    Expands the window to July, August, and September. 
+    Using only August (as seen in the logs) resulted in too few scenes for a clean composite.
+    """
+    # 07 = July, 08 = August, 09 = September
+    summer = [item for item in items 
+              if item.properties["datetime"][5:7] in ["07", "08", "09"]]
+    print(f"  Summer window (July-Sept): {len(summer)} scenes")
+    return pystac.ItemCollection(summer)
+
+def load_and_process(items, bbox, epsg, assets):
+    signed = pc.sign(items)
+    ds = stackstac.stack(
+        signed,
+        epsg=epsg,
+        assets=assets,
+        bounds_latlon=bbox,
+        resolution=30
+    )
+    
+    print("  Computing and loading data into memory...")
+    with dask.diagnostics.ProgressBar():
+        ds = ds.compute()
+
+    # Scaling Check
+    sample_val = float(ds.sel(band="red").max())
+    spectral_bands = ["blue", "green", "red", "nir08", "swir16", "swir22"]
+    
+    scaled = {}
+    if sample_val > 100:
+        print(f"  Detected raw DN (Max: {sample_val}). Applying Collection 2 scaling.")
+        for band_name in spectral_bands:
+            band_data = ds.sel(band=band_name).where(ds.sel(band=band_name) != 0)
+            scaled[band_name] = band_data * 0.0000275 - 0.2
+    else:
+        print(f"  Data appears already scaled (Max: {sample_val}). Skipping manual scaling.")
+        for band_name in spectral_bands:
+            scaled[band_name] = ds.sel(band=band_name).where(ds.sel(band=band_name) != 0)
+
+   # --- RELAXED CLOUD MASKING ---
+    qa = ds.sel(band="qa_pixel")
+    # We keep standard cloud and shadow, but REMOVE dilated cloud 
+    # to stop the algorithm from eating the glaciers.
+    cloud = (qa.astype(int) & (1 << 3)) > 0
+    shadow = (qa.astype(int) & (1 << 4)) > 0
+    
+    clear_mask = ~(cloud | shadow)
+
+    # Apply mask to all spectral bands
+    ds_masked = xr.Dataset({b: scaled[b].where(clear_mask) for b in spectral_bands})
+
+    # Median Composite
+    median_comp = ds_masked.median(dim="time", skipna=True)
+
+    # NDSI Calculation
+    ndsi = (median_comp.green - median_comp.swir16) / \
+           (median_comp.green + median_comp.swir16 + 1e-9)
+    ndsi.name = "ndsi"
+
+    composite = xr.merge([median_comp, ndsi])
+    
+    return ds, ds_masked, clear_mask, composite, ndsi
+
+
+def export_composite(composite, ndsi, period_label, epsg):
+    """Export multiband GeoTIFF, NDSI, and snow binary."""
+    crs = f"EPSG:{epsg}"
+    band_order = ["blue", "green", "red", "nir08", "swir16", "swir22", "ndsi"]
+    
+    # Multi-band stack
+    stack = composite[band_order].to_array(dim="band")
+    stack = stack.assign_coords(band=band_order)
+    stack.rio.write_crs(crs, inplace=True)
+    tif_path = f"{OUTPUT_DIR}composite_{period_label}_multiband.tif"
+    stack.rio.to_raster(tif_path)
+    print(f"  Saved: {tif_path}")
+    
+    # NDSI
+    ndsi_out = ndsi.copy()
+    ndsi_out.rio.write_crs(crs, inplace=True)
+    ndsi_path = f"{OUTPUT_DIR}ndsi_{period_label}.tif"
+    ndsi_out.rio.to_raster(ndsi_path)
+    print(f"  Saved: {ndsi_path}")
+    
+    # Snow binary
+    snow = (ndsi > 0.4).astype("uint8")
+    snow.rio.write_crs(crs, inplace=True)
+    snow_path = f"{OUTPUT_DIR}snow_binary_{period_label}.tif"
+    snow.rio.to_raster(snow_path)
+    print(f"  Saved: {snow_path}")
+    
+    return tif_path
+
+
+print("Functions defined.")
+
+
+composites = {}
+composite_paths = {}
+
+for period_name, cfg in PERIODS.items():
+    print(f"\n{'='*60}")
+    print(f"  {period_name.upper()} ({cfg['label']}) - Platforms: {cfg['platforms']}")
+    print(f"{'='*60}")
+    
+    # 1. Search Planetary Computer
+    items = search_landsat(
+        AOI, cfg["date_start"], cfg["date_end"], cfg["platforms"]
+    )
+    
+    # 2. Filter for AOI overlap
+    items = filter_overlap(items, AOI)
+    
+    # 3. USE NEW SUMMER FILTER (July-Sept) instead of just August
+    items = filter_summer(items) 
+    
+    if len(items) == 0:
+        print("  WARNING: No scenes found! Try relaxing filters.")
+        continue
+    
+    # 4. Load, Scale, Mask, and Composite using updated function
+    ds, ds_masked, clear_mask, composite, ndsi = load_and_process(
+        items, BBOX, EPSG, LANDSAT_ASSETS
+    )
+    
+    # 5. Export results to GeoTIFF [cite: 29, 61]
+    tif_path = export_composite(composite, ndsi, cfg["label"], EPSG)
+    
+    composites[period_name] = composite
+    composite_paths[period_name] = tif_path
+    
+    # 6. Calculate NDSI-based snow percentage [cite: 31, 63]
+    # Using a threshold of 0.4 for snow/ice [cite: 42, 63]
+    snow_pct = float((ndsi > 0.4).sum() / ndsi.notnull().sum() * 100)
+    print(f"  Snow cover: {snow_pct:.1f}%")
+
+print(f"\n{'='*60}")
+print("All periods processed!")
+
+
+import matplotlib.colors as mcolors
+
+# 3 rows: NDSI, Snow Mask, and SWIR False Color
+fig, axes = plt.subplots(3, 3, figsize=(20, 18))
+
+for col, (name, comp) in enumerate(composites.items()):
+    label = PERIODS[name]["label"]
+    
+    # Row 1: NDSI [cite: 32]
+    comp.ndsi.plot(ax=axes[0, col], cmap="RdYlBu", vmin=-0.5, vmax=1.0, robust=True)
+    axes[0, col].set_title(f"{label} - NDSI")
+    axes[0, col].set_axis_off()
+    
+    # Row 2: Snow Mask (Threshold > 0.4) [cite: 63]
+    snow = (comp.ndsi > 0.4).astype(float)
+    mask_cmap = mcolors.ListedColormap(['#8B4513', '#00BFFF'])
+    snow.plot(ax=axes[1, col], cmap=mask_cmap, add_colorbar=False)
+    axes[1, col].set_title(f"{label} - Snow Mask")
+    axes[1, col].set_axis_off()
+
+    # Row 3: SWIR False Color (SWIR1, NIR, Green) 
+    # Snow = Cyan, Vegetation = Green, Clouds = White/Pink
+    swir_rgb = comp[['swir16', 'nir08', 'green']].to_array().transpose('y', 'x', 'variable')
+    swir_rgb.plot.imshow(ax=axes[2, col], robust=True)
+    axes[2, col].set_title(f"{label} - SWIR False Color (Snow=Cyan)")
+    axes[2, col].set_axis_off()
+
+plt.suptitle("QA Check: Identification of Snow/Ice and Missing Pixels", fontsize=16)
+plt.tight_layout()
+plt.show()
+
+
+def export_swir_for_qgis(composite_tif, output_path):
+    """
+    Exports a SWIR False Color (SWIR1, NIR, Green) GeoTIFF.
+    In QGIS, Snow will be Bright Cyan and Clouds will be White/Pink.
+    """
+    with rasterio.open(composite_tif) as src:
+        # Band mapping from your BAND_MAP: 
+        # swir16 = 5, nir08 = 4, green = 2
+        swir = percentile_stretch(src.read(5).astype(np.float32))
+        nir = percentile_stretch(src.read(4).astype(np.float32))
+        green = percentile_stretch(src.read(2).astype(np.float32))
+        
+        profile = src.profile.copy()
+        profile.update(count=3, dtype='uint8', compress='lzw')
+        
+        with rasterio.open(output_path, 'w', **profile) as dst:
+            dst.write((swir * 255).astype(np.uint8), 1) # Red channel
+            dst.write((nir * 255).astype(np.uint8), 2)  # Green channel
+            dst.write((green * 255).astype(np.uint8), 3) # Blue channel
+    
+    print(f"SWIR False Color exported for QGIS: {output_path}")
+
+# Run this for your recent period
+if 'recent' in composite_paths:
+    export_swir_for_qgis(composite_paths['recent'], f"{OUTPUT_DIR}swir_for_qgis.tif")
