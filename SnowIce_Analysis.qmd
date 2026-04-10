@@ -1,0 +1,493 @@
+---
+title: "RF_SnowIce"
+---
+
+## Libraries and paths
+
+```{r}
+library(terra)
+library(sf)
+library(ranger)
+library(caret)
+library(tmap)
+library(ggplot2)
+library(dplyr)
+library(elevatr)
+library(patchwork)
+```
+
+```{r}
+data_dir <- "C:/Users/hewet/Desktop/Spatial Statistics/output"
+
+composite_files <- list(
+  early  = file.path(data_dir, "composite_2004-2006_multiband.tif"),
+  mid    = file.path(data_dir, "composite_2013-2015_multiband.tif"),
+  recent = file.path(data_dir, "composite_2022-2024_multiband.tif")
+)
+
+training_shp <- file.path(data_dir, "training_polygons.shp")
+band_names <- c("blue", "green", "red", "nir", "swir1", "swir2", "ndsi")
+spectral_bands <- c("blue", "green", "red", "nir", "swir1", "swir2")
+
+out_dir <- file.path(data_dir, "results")
+dir.create(out_dir, showWarnings = FALSE)
+
+period_labels <- c(early = "2004-2006", mid = "2013-2015", recent = "2022-2024")
+```
+
+## NDSI and Polygons
+
+```{r}
+r_recent <- rast(composite_files$recent)
+names(r_recent) <- band_names
+
+# recalculate NDSI — python export had weird edge values once
+r_recent[["ndsi"]] <- (r_recent[["green"]] - r_recent[["swir1"]]) /
+                       (r_recent[["green"]] + r_recent[["swir1"]])
+
+training_polys <- st_read(training_shp, quiet = TRUE)
+cat("Training polygons:", nrow(training_polys), "\n")
+print(table(training_polys$class))
+
+if (st_crs(training_polys) != st_crs(r_recent))
+  training_polys <- st_transform(training_polys, crs(r_recent))
+```
+
+## Extract spectral data and train/test split
+
+```{r}
+training_polys$polygon_id <- seq_len(nrow(training_polys))
+
+extracted <- terra::extract(r_recent, vect(training_polys), df = TRUE, ID = TRUE)
+extracted$class <- training_polys$class[extracted$ID]
+extracted$polygon_id <- training_polys$polygon_id[extracted$ID]
+
+# drop NAs and all-zero rows (shadow/fill pixels)
+extracted <- extracted[complete.cases(extracted[, band_names]), ]
+extracted <- extracted[rowSums(extracted[, band_names] == 0) == 0, ]
+
+cat("Extracted", nrow(extracted), "pixels\n")
+cat("  Snow:", sum(extracted$class == 1), " | Not snow:", sum(extracted$class == 0), "\n")
+
+# spatial block split by polygon — prevents train/test leakage from adjacent pixels
+set.seed(42)
+unique_polys <- unique(extracted$polygon_id)
+test_polys  <- sample(unique_polys, round(length(unique_polys) * 0.3))
+train_polys <- setdiff(unique_polys, test_polys)
+
+train_data <- extracted[extracted$polygon_id %in% train_polys, ]
+test_data  <- extracted[extracted$polygon_id %in% test_polys, ]
+train_data$class <- as.factor(train_data$class)
+test_data$class  <- as.factor(test_data$class)
+
+cat("Train:", nrow(train_data), "px from", length(train_polys), "polys\n")
+cat("Test: ", nrow(test_data),  "px from", length(test_polys),  "polys\n")
+```
+
+```{r}
+# 6 spectral bands only — NDSI excluded so we can compare RF vs NDSI fairly
+rf_model <- ranger(
+  class ~ blue + green + red + nir + swir1 + swir2,
+  data = train_data,
+  num.trees = 500,
+  mtry = floor(sqrt(length(spectral_bands))),
+  importance = "impurity",
+  seed = 42
+)
+
+imp <- data.frame(feature = names(rf_model$variable.importance),
+                  importance = rf_model$variable.importance) |>
+  arrange(importance)
+
+par(mar = c(5, 8, 4, 2))
+barplot(imp$importance, names.arg = imp$feature, horiz = TRUE, las = 1,
+        col = "steelblue", main = "Variable Importance (Gini)", xlab = "Importance")
+
+png(file.path(out_dir, "variable_importance.png"), width = 800, height = 500)
+par(mar = c(5, 8, 4, 2))
+barplot(imp$importance, names.arg = imp$feature, horiz = TRUE, las = 1,
+        col = "steelblue", main = "Variable Importance (Gini)", xlab = "Importance")
+dev.off()
+```
+
+```{r}
+rf_pred <- predict(rf_model, data = test_data[, spectral_bands])
+y_pred_rf <- rf_pred$predictions
+y_pred_ndsi <- factor(ifelse(test_data$ndsi > 0.4, 1, 0), levels = c("0", "1"))
+
+cm_rf   <- confusionMatrix(y_pred_rf,   test_data$class, positive = "1")
+cm_ndsi <- confusionMatrix(y_pred_ndsi, test_data$class, positive = "1")
+
+draw_matrix <- function(cm, title, color_theme) {
+  tab <- as.matrix(cm$table)
+  image(1:2, 1:2, t(tab)[, 2:1], col = colorRampPalette(c("white", color_theme))(20),
+        axes = FALSE, xlab = "Predicted", ylab = "Actual",
+        main = paste0(title, " (OA: ", round(cm$overall["Accuracy"], 3), ")"))
+  axis(1, at = 1:2, labels = c("Not Snow", "Snow/Ice"))
+  axis(2, at = 1:2, labels = c("Snow/Ice", "Not Snow"))
+  for (i in 1:2) for (j in 1:2) text(i, 3 - j, tab[j, i], cex = 1.5, font = 2)
+  box()
+}
+
+# producer's = sensitivity, user's = PPV
+acc_table <- data.frame(
+  Method = c("Random Forest", "NDSI > 0.4"),
+  OA_pct = round(c(cm_rf$overall["Accuracy"], cm_ndsi$overall["Accuracy"]) * 100, 1),
+  Kappa  = round(c(cm_rf$overall["Kappa"], cm_ndsi$overall["Kappa"]), 3),
+  Prod_Acc_pct = round(c(cm_rf$byClass["Sensitivity"], cm_ndsi$byClass["Sensitivity"]) * 100, 1),
+  User_Acc_pct = round(c(cm_rf$byClass["Pos Pred Value"], cm_ndsi$byClass["Pos Pred Value"]) * 100, 1)
+)
+print(acc_table)
+write.csv(acc_table, file.path(out_dir, "accuracy_comparison.csv"), row.names = FALSE)
+
+png(file.path(out_dir, "confusion_matrices.png"), width = 1200, height = 500)
+par(mfrow = c(1, 2), mar = c(5, 5, 4, 2))
+draw_matrix(cm_rf, "Random Forest", "steelblue")
+draw_matrix(cm_ndsi, "NDSI Threshold", "coral")
+dev.off()
+par(mfrow = c(1, 1))
+```
+
+```{r}
+classify_raster <- function(raster_path, rf_model, band_names, out_prefix, out_dir) {
+  cat("Classifying:", basename(raster_path), "\n")
+  r <- rast(raster_path)
+  names(r) <- band_names
+
+  denom <- r[["green"]] + r[["swir1"]]
+  r[["ndsi"]] <- ifel(denom > 0.01, (r[["green"]] - r[["swir1"]]) / denom, NA)
+
+  ndsi_rast <- ifel(r[["ndsi"]] > 0.4, 1, 0)
+  names(ndsi_rast) <- "class"
+
+  pred_fun <- function(model, data)
+    as.integer(as.character(predict(model, data, num.threads = 1)$predictions))
+  rf_rast <- predict(r[[spectral_bands]], rf_model, fun = pred_fun, na.rm = TRUE)
+  names(rf_rast) <- "class"
+
+  writeRaster(rf_rast,   file.path(out_dir, paste0(out_prefix, "_rf.tif")),
+              overwrite = TRUE, datatype = "INT1U", NAflag = 255)
+  writeRaster(ndsi_rast, file.path(out_dir, paste0(out_prefix, "_ndsi.tif")),
+              overwrite = TRUE, datatype = "INT1U", NAflag = 255)
+  list(rf = rf_rast, ndsi = ndsi_rast)
+}
+
+classified <- list()
+for (period in names(composite_files)) {
+  if (!file.exists(composite_files[[period]])) next
+  classified[[period]] <- classify_raster(
+    composite_files[[period]], rf_model, band_names,
+    paste0("classified_", period_labels[period]), out_dir)
+}
+```
+
+## Change Detection
+
+```{r}
+early_rf  <- classified$early$rf
+recent_rf <- classified$recent$rf
+
+# early*2 + recent encodes 4 change classes
+change <- classify(early_rf * 2 + recent_rf,
+                   matrix(c(0,0, 1,2, 2,1, 3,3), ncol = 2, byrow = TRUE))
+names(change) <- "change"
+writeRaster(change, file.path(out_dir, "change_map.tif"), overwrite = TRUE, datatype = "INT1U")
+
+change_vals <- values(change, na.rm = TRUE)
+labels <- c("Stable No-Snow", "Snow Loss", "Snow Gain", "Stable Snow")
+for (i in 0:3)
+  cat(sprintf("  %s: %s px (%.1f%%)\n", labels[i+1],
+              format(sum(change_vals == i), big.mark = ","), 100 * sum(change_vals == i) / length(change_vals)))
+```
+
+```{r}
+# DEM from AWS, resampled to 30m to match Landsat grid
+dem_sp <- get_elev_raster(locations = classified$recent$rf, z = 10, clip = "bbox")
+dem <- rast(dem_sp)
+names(dem) <- "elevation"
+dem <- resample(dem, classified$recent$rf, method = "bilinear")
+writeRaster(dem, file.path(out_dir, "dem_aligned.tif"), overwrite = TRUE)
+```
+
+```{r}
+# ---- SNOWLINE EXTRACTION ----
+# the classified rasters are hard 0/1 so if you vectorize them directly you get
+# jagged pixel-edge boundaries. instead we smooth first with a 7x7 moving average
+# which turns the 0/1 into a probability surface, then pull the 0.5 contour off that.
+# the result is a smooth line that follows the actual snow transition.
+
+snowlines <- list()
+snow_polys <- list()
+
+for (period in names(classified)) {
+  # 7x7 focal mean — each pixel becomes the average of its neighbors
+  # so a pixel surrounded by snow gets ~1.0, surrounded by bare gets ~0.0,
+  # and pixels at the edge of snow get something in between
+  snow_smooth <- focal(classified[[period]]$rf, w = 7, fun = "mean", na.rm = TRUE)
+
+  # the 0.5 contour on this smoothed surface IS the snowline
+  # dTolerance=30 simplifies the line to roughly one vertex per pixel
+  snowlines[[period]] <- st_as_sf(as.contour(snow_smooth, levels = 0.5)) |>
+    st_simplify(dTolerance = 30)
+
+  # we also need filled polygons (not just lines) for the retreat zone later
+  # threshold the smoothed surface back to binary, then vectorize
+  snow_binary <- ifel(snow_smooth >= 0.5, 1, 0)
+  snow_vec <- as.polygons(snow_binary, dissolve = TRUE)
+  # keep only the snow=1 polygons, merge them into one multipolygon
+  snow_polys[[period]] <- st_as_sf(snow_vec[snow_vec[[1]] == 1, ]) |>
+    st_union() |> st_make_valid()
+
+  # export everything for QGIS
+  st_write(snowlines[[period]],
+           file.path(out_dir, paste0("snowline_", period, ".gpkg")),
+           delete_layer = TRUE, quiet = TRUE)
+  st_write(st_sf(geometry = snow_polys[[period]]),
+           file.path(out_dir, paste0("snow_poly_", period, ".gpkg")),
+           delete_layer = TRUE, quiet = TRUE)
+}
+```
+
+```{r}
+# ---- RETREAT ZONE ----
+# st_difference(A, B) gives us the parts of A that don't overlap with B
+# so early minus recent = areas that had snow in 2005 but not in 2023
+retreat_zone <- st_difference(snow_polys$early, snow_polys$recent) |> st_make_valid()
+retreat_zone_sf <- st_sf(geometry = retreat_zone)
+cat("Retreat zone:", round(as.numeric(st_area(retreat_zone)) / 1e6, 2), "km2\n")
+
+st_write(retreat_zone_sf, file.path(out_dir, "retreat_zone.gpkg"),
+         delete_layer = TRUE, quiet = TRUE)
+```
+
+```{r}
+# ---- HORIZONTAL RETREAT SPEED ----
+# the idea: drop points along the EARLY snow boundary, then for each point
+# ask "how far is the nearest point on the RECENT snow boundary?"
+# that distance is how far the snowline moved at that location.
+#
+# we also need to know the DIRECTION — did the snow retreat (shrink) or
+# advance (grow)? we check if each early-snowline point is now inside
+# the recent snow polygon:
+#   - inside recent snow → snow still there or grew → NEGATIVE (advance)
+#   - outside recent snow → snow disappeared → POSITIVE (retreat)
+
+# convert the snow polygons to individual line segments for sampling
+early_lines <- snow_polys$early |>
+  st_cast("MULTILINESTRING", warn = FALSE) |> st_cast("LINESTRING", warn = FALSE)
+recent_lines <- snow_polys$recent |>
+  st_cast("MULTILINESTRING", warn = FALSE) |> st_cast("LINESTRING", warn = FALSE)
+
+# one point every 90m along the early boundary
+sample_pts <- st_line_sample(early_lines, density = 1/90) |>
+  st_cast("POINT") |> st_as_sf()
+
+# for each point, find the single closest recent boundary segment
+# then measure the euclidean distance to it
+nearest_idx <- st_nearest_feature(sample_pts, recent_lines)
+raw_dist <- as.numeric(st_distance(sample_pts, recent_lines[nearest_idx, ], by_element = TRUE))
+
+# apply the sign based on whether the point is inside the recent snow polygon
+inside <- st_within(sample_pts, st_sf(geometry = snow_polys$recent), sparse = FALSE)[, 1]
+sample_pts$retreat_m <- ifelse(inside, -raw_dist, raw_dist)
+sample_pts$retreat_m_per_yr <- sample_pts$retreat_m / 18  # 18 years between 2005 and 2023
+
+# keep unsigned version too — rose plot and boxplot need magnitude only
+sample_pts$abs_retreat_m <- raw_dist
+sample_pts$abs_retreat_m_per_yr <- raw_dist / 18
+
+cat("Sampled", nrow(sample_pts), "points\n")
+cat("  Retreated:", sum(!inside), "| Advanced:", sum(inside), "\n")
+```
+
+```{r}
+# ---- ASPECT AND ELEVATION ----
+# grab the slope aspect and elevation at each sample point so we can
+# see if certain slope directions melt faster
+
+aspect_rast <- terrain(dem, v = "aspect", unit = "degrees")
+env_vals <- terra::extract(c(dem, aspect_rast), vect(sample_pts))
+sample_pts$elev   <- env_vals[[2]]
+sample_pts$aspect <- env_vals[[3]]
+
+# bin aspect degrees into 8 compass directions
+# the +22.5 offset centers each bin (so "N" covers 337.5-22.5 degrees, etc)
+sample_pts$compass <- with(sample_pts, {
+  dirs <- c("N","NE","E","SE","S","SW","W","NW")
+  factor(dirs[floor(((aspect + 22.5) %% 360) / 45) + 1], levels = dirs)
+})
+
+st_write(sample_pts, file.path(out_dir, "retreat_speed_points.gpkg"),
+         delete_layer = TRUE, quiet = TRUE)
+writeRaster(aspect_rast, file.path(out_dir, "aspect.tif"), overwrite = TRUE)
+
+# filter before plotting:
+# - drop any points with missing values
+# - 15m minimum to exclude points that basically didn't move
+# - trim top 2% which are usually artifacts from coverage gaps at the raster edge
+pts_df <- sample_pts |> st_drop_geometry() |>
+  filter(!is.na(retreat_m_per_yr), !is.na(elev), !is.na(aspect), abs_retreat_m > 15)
+q98 <- quantile(pts_df$abs_retreat_m, 0.98, na.rm = TRUE)
+pts_df <- pts_df |> filter(abs_retreat_m <= q98)
+cat(nrow(pts_df), "points after filtering\n")
+```
+
+```{r}
+# ---- ROSE PLOT AND BOXPLOT ----
+# these use UNSIGNED (absolute) retreat distances
+# if we used signed values, directions with a mix of retreat and advance
+# would cancel out and look like nothing happened
+
+aspect_stats <- pts_df |>
+  group_by(compass) |>
+  summarise(mean_retreat = mean(abs_retreat_m_per_yr, na.rm = TRUE), n = n())
+
+plot_aspect_rose <- ggplot(aspect_stats, aes(x = compass, y = mean_retreat, fill = mean_retreat)) +
+  geom_col(width = 0.9, color = "grey30") +
+  coord_polar(start = 0) +
+  scale_fill_gradient(low = "#FFF5B1", high = "#CC0000", name = "Mean retreat\n(m/yr)") +
+  labs(title = "Snow Retreat Speed by Slope Aspect",
+       subtitle = "How fast the snowline retreated on each facing slope",
+       x = NULL, y = NULL) +
+  theme_minimal() +
+  theme(axis.text.y = element_blank(), axis.text.x = element_text(size = 11, face = "bold"))
+print(plot_aspect_rose)
+ggsave(file.path(out_dir, "polar_retreat_by_aspect.png"), plot_aspect_rose, width = 7, height = 7)
+
+# boxplot shows the full spread within each direction
+aspect_order <- aspect_stats |> arrange(desc(mean_retreat)) |> pull(compass)
+pts_df$compass_sorted <- factor(pts_df$compass, levels = aspect_order)
+
+plot_boxplot <- ggplot(pts_df, aes(x = compass_sorted, y = abs_retreat_m_per_yr, fill = compass_sorted)) +
+  geom_boxplot(outlier.alpha = 0.3) +
+  scale_fill_brewer(palette = "Blues", guide = "none") +
+  labs(title = "Retreat Speed Distribution by Aspect",
+       x = "Slope direction (sorted by mean retreat)", y = "Retreat speed (m/yr)") +
+  theme_minimal()
+print(plot_boxplot)
+ggsave(file.path(out_dir, "boxplot_retreat_by_aspect.png"), plot_boxplot, width = 8, height = 5)
+```
+
+```{r}
+# ---- SNOWLINE ALTITUDE (SLA) ----
+# estimates where the snowline sits vertically by sampling elevation along
+# the snow polygon boundaries. uses the 10th percentile instead of the minimum
+# because the true minimum would just pick up some random low-elevation patch.
+# patches smaller than 0.1 km2 get dropped — they're usually noise.
+
+get_sla <- function(snow_rast, dem_rast, min_area_m2 = 100000) {
+  # vectorize the raw classified raster (not the smoothed one)
+  snow_sf <- st_as_sf(as.polygons(snow_rast, dissolve = TRUE))
+  snow_sf <- snow_sf[snow_sf[[1]] == 1, ]
+  snow_sf <- snow_sf[as.numeric(st_area(snow_sf)) > min_area_m2, ]
+
+  # convert polygon edges to lines, sample points every 60m along them
+  pts <- snow_sf |>
+    st_cast("MULTILINESTRING") |> st_cast("LINESTRING", warn = FALSE) |>
+    st_line_sample(density = 1/60) |> st_cast("POINT") |> st_as_sf()
+
+  # 10th percentile = approximate lower limit of the main snowfield
+  as.numeric(quantile(terra::extract(dem_rast, vect(pts))[, 2], probs = 0.10, na.rm = TRUE))
+}
+
+sla_early  <- get_sla(classified$early$rf, dem)
+sla_recent <- get_sla(classified$recent$rf, dem)
+alt_diff <- sla_recent - sla_early
+
+cat(sprintf("SLA early: %.0fm, recent: %.0fm, diff: +%.0fm (%.1f m/yr)\n",
+            sla_early, sla_recent, alt_diff, alt_diff / 18))
+```
+
+```{r}
+# ---- VERTICAL PROFILE ----
+# density plot showing the elevation distribution of snow pixels
+# flipped sideways so elevation runs up the y-axis like a real mountain
+
+get_snow_elev <- function(snow_rast, label) {
+  data.frame(elev = dem[snow_rast == 1][, 1], Period = label)
+}
+
+combined_profile <- bind_rows(
+  get_snow_elev(classified$early$rf, period_labels["early"]),
+  get_snow_elev(classified$recent$rf, period_labels["recent"])
+)
+
+plot_vertical <- ggplot(combined_profile, aes(x = elev, fill = Period, color = Period)) +
+  geom_density(alpha = 0.4, adjust = 1.5) +
+  geom_vline(xintercept = c(sla_early, sla_recent), color = c("blue", "red"),
+             linetype = "dashed", linewidth = 1) +
+  annotate("text", x = c(sla_early - 50, sla_recent + 50), y = 0.0001,
+           label = c(paste0("SLA '04:\n", round(sla_early), "m"),
+                     paste0("SLA '24:\n", round(sla_recent), "m")),
+           color = c("blue", "red")) +
+  scale_fill_manual(values = c("2004-2006" = "blue", "2022-2024" = "red")) +
+  scale_color_manual(values = c("2004-2006" = "darkblue", "2022-2024" = "darkred")) +
+  coord_flip() +
+  labs(title = "Snowline Vertical Profile", x = "Elevation (m)", y = "Relative Snow Density") +
+  theme_minimal() + theme(legend.position = "bottom")
+ggsave(file.path(out_dir, "snowline_vertical_retreat.png"), plot_vertical, width = 6, height = 8)
+```
+
+```{r}
+# snow area per period in km2 (30x30m = 0.0009 km2 per pixel)
+summary_table <- do.call(rbind, lapply(names(classified), function(p) {
+  data.frame(
+    Period = period_labels[p],
+    RF_Snow_km2   = round(sum(values(classified[[p]]$rf)   == 1, na.rm = TRUE) * 0.0009, 2),
+    NDSI_Snow_km2 = round(sum(values(classified[[p]]$ndsi) == 1, na.rm = TRUE) * 0.0009, 2))
+}))
+write.csv(summary_table, file.path(out_dir, "snow_cover_summary.csv"), row.names = FALSE)
+```
+
+```{r}
+# snow cover by 200m elevation band
+r_stack <- c(dem, classified$early$rf, classified$recent$rf)
+names(r_stack) <- c("elev", "early", "recent")
+elev_df <- as.data.frame(r_stack, na.rm = TRUE)
+
+band_stats <- elev_df |>
+  mutate(elev_mid = floor(elev / 200) * 200 + 100,
+         band = paste0(elev_mid - 100, "-", elev_mid + 100, "m")) |>
+  group_by(band, elev_mid) |>
+  summarise(n_pixels = n(), early_pct = 100 * mean(early == 1),
+            recent_pct = 100 * mean(recent == 1), .groups = "drop") |>
+  filter(n_pixels >= 100) |>
+  mutate(net_change = recent_pct - early_pct)
+
+bar_long <- band_stats |>
+  select(band, elev_mid, early_pct, recent_pct) |>
+  tidyr::pivot_longer(cols = c(early_pct, recent_pct), names_to = "period", values_to = "snow_pct") |>
+  mutate(period = ifelse(period == "early_pct", period_labels["early"], period_labels["recent"]))
+
+p_bars <- ggplot(bar_long, aes(x = snow_pct, y = reorder(band, elev_mid), fill = period)) +
+  geom_col(position = "dodge", width = 0.7) +
+  scale_fill_manual(values = setNames(c("#4A90D9", "#D94A4A"),
+                    c(period_labels["early"], period_labels["recent"])), name = "Period") +
+  labs(x = "Snow cover (%)", y = "Elevation band") +
+  theme_minimal() + theme(legend.position = "bottom")
+
+p_change <- ggplot(band_stats, aes(x = net_change, y = reorder(band, elev_mid), fill = net_change < 0)) +
+  geom_col(width = 0.7, show.legend = FALSE) +
+  scale_fill_manual(values = c("TRUE" = "#D94A4A", "FALSE" = "#4A90D9")) +
+  geom_vline(xintercept = 0, linetype = "dashed") +
+  labs(x = "Change (pp)", y = NULL) + theme_minimal()
+
+plot_elev_bands <- p_bars + p_change +
+  plot_layout(widths = c(1.3, 1)) +
+  plot_annotation(title = "Snow Cover by Elevation",
+                  theme = theme(plot.title = element_text(size = 14, face = "bold")))
+ggsave(file.path(out_dir, "snow_cover_by_elevation.png"), plot_elev_bands, width = 12, height = 8)
+```
+
+```{r}
+# LOESS uses signed retreat so it can show snow advance (negative) at high elevations
+plot_retreat_elev <- ggplot(pts_df, aes(x = elev, y = retreat_m_per_yr, color = compass)) +
+  geom_smooth(se = FALSE, method = "loess", span = 0.75, linewidth = 1.2) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(title = "Retreat Speed vs Elevation by Aspect",
+       x = "Elevation (m)", y = "Retreat speed (m/yr)", color = "Aspect") +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+print(plot_retreat_elev)
+ggsave(file.path(out_dir, "retreat_speed_vs_elevation.png"), plot_retreat_elev, width = 8, height = 5)
+```
